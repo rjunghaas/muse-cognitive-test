@@ -1,0 +1,54 @@
+# Personal session data - never commit
+data/
+muse_cognitive_task/data/
+docker/
+
+# XDF raw recordings
+*.xdf
+
+# Analyzed session JSONs
+*_analyzed.json
+
+# Session and trial logs
+*_session.json
+*_trials.json
+*_manifest.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+venv/
+env/
+.venv/
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+.Spotlight-V7
+.Trashes
+
+# Docker volumes (local only)
+postgres_data/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
