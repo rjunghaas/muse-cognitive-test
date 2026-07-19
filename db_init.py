@@ -378,7 +378,7 @@ def insert_rt_behavioral(conn, m):
     conn.commit()
 
 
-def load_session(conn, path):
+def load_session(conn, path, overwrite=False):
     m = load_json_file(path)
     session_id = m.get('session_id')
 
@@ -387,8 +387,11 @@ def load_session(conn, path):
         return False
 
     if session_exists(conn, session_id):
-        print(f"  SKIP {path.name} — already in database")
-        return False
+        if overwrite:
+            delete_session(conn, session_id)
+        else:
+            print(f"  SKIP {path.name} — already in database")
+            return False
 
     insert_session(conn, m)
     insert_covariates(conn, m)
@@ -403,12 +406,37 @@ def load_session(conn, path):
     return True
 
 
+def delete_session(conn, session_id):
+    """Delete all rows for a session in correct foreign key order."""
+    tables = [
+        'rt_behavioral',
+        'nback_behavioral',
+        'rt_eeg_metrics',
+        'nback_eeg_metrics',
+        'baseline_composites',
+        'baseline_metrics',
+        'covariates',
+        'sessions',
+    ]
+    with conn.cursor() as cur:
+        for table in tables:
+            cur.execute(
+                f"DELETE FROM {table} WHERE session_id = %s",
+                (session_id,)
+            )
+    conn.commit()
+    print(f"  DELETED existing data for {session_id}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Load analyzed session JSONs into Postgres.')
     parser.add_argument(
         '--file', type=str, default=None,
         help='Load a single JSON file instead of scanning /data/analyzed/')
+    parser.add_argument(
+        '--overwrite', action='store_true',
+        help='Delete and replace existing session data if session_id already exists')
     args = parser.parse_args()
 
     print("Connecting to database...")
@@ -425,7 +453,7 @@ def main():
     skipped = 0
 
     for path in files:
-        result = load_session(conn, path)
+        result = load_session(conn, path, overwrite=args.overwrite)
         if result:
             loaded += 1
         else:

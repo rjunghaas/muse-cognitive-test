@@ -22,9 +22,9 @@ class NumpyEncoder(json.JSONEncoder):
         return super().default(obj)
 
 # UPDATE FILENAMES BEFORE EACH RUN
-xdf_filename = "session_2026-05-23T08-18-46.xdf"
-session_filename = "2026-05-23T08-18-11_session.json"
-trials_filename = "2026-05-23T08-18-11_trials.json"
+xdf_filename = "session_2026-07-19T08-41-55.xdf"
+session_filename = "2026-07-19T08-41-38_session.json"
+trials_filename = "2026-07-19T08-41-38_trials.json"
 
 # FILENAME CONSTANTS
 XDF_DIR = "./data"
@@ -134,6 +134,7 @@ def preprocess(raw, events):
     print(f"ICA components excluded: {eog_indices}")
 
     raw_clean = ica.apply(raw.copy())
+    print(f"ICA explained variance: {ica.get_explained_variance_ratio(raw)}")
 
     return raw_clean, events
 
@@ -329,6 +330,7 @@ def compute_nback_erp_epochs(raw_clean, events, event_id, ch_names):
         baseline=baseline,
         reject={'eeg': 200e-6},  # 200 microvolt threshold, data is in Volts
         reject_by_annotation=False,
+        event_repeated='drop',
         preload=True,
         verbose=False
     )
@@ -385,20 +387,20 @@ def compute_p300(epochs, ch_names):
         'channels_averaged': ['AF7', 'AF8']
     }
 
-def compute_alpha_erd(raw_clean, events, event_id, ch_names, fs=256):
+def compute_alpha_erd(raw_clean, events, event_id, ch_names, fs=256, channel_quality=None):
     """
-        Compute alpha ERD for each channel.
-        Epochs: -500ms to +2000ms around all N-back stimuli (target + nontarget).
-        Baseline: -500ms to -100ms pre-stimulus
-        ERD = (task_alpha - baseline_alpha) / baseline_alpha * 100
-        Negative values = expected suppression during cognitive engagement.
+    Compute alpha ERD for each channel.
+    Epochs: -1000ms to +1500ms around all N-back stimuli (target + nontarget).
+    Baseline: -1000ms to -100ms pre-stimulus (900ms window for stable Welch).
+    ERD = (task_alpha - baseline_alpha) / baseline_alpha * 100
+    Negative values = expected suppression during cognitive engagement.
     """
-    tmin, tmax = -1.0, 2.0
-    baseline_win = (-1.0, -0.1)  # pre-stimulus baseline window
+    tmin, tmax = -1.0, 1.5
+    baseline_win = (-1.0, -0.1)  # 900ms pre-stimulus baseline
 
-    # Include both target and non-target stimulus
+    # Include both target and non-target stimuli
     stimulus_event_ids = {
-        'TARGET': event_id['NBACK_STIMULUS_TARGET'],
+        'TARGET':    event_id['NBACK_STIMULUS_TARGET'],
         'NONTARGET': event_id['NBACK_STIMULUS_NONTARGET'],
     }
 
@@ -408,14 +410,15 @@ def compute_alpha_erd(raw_clean, events, event_id, ch_names, fs=256):
         event_id=stimulus_event_ids,
         tmin=tmin,
         tmax=tmax,
-        baseline=None,  # no MNE baseline correction - we compute manually
-        reject={'eeg': 150e-6},
+        baseline=None,       # no MNE baseline correction - computed manually
+        reject={'eeg': 200e-6},
+        event_repeated='drop',
         preload=True,
         verbose=False
     )
 
     n_total = sum(np.isin(events[:, 2], list(stimulus_event_ids.values())))
-    n_kept = len(epochs)
+    n_kept  = len(epochs)
     artifact_rate = ((n_total - n_kept) / n_total * 100) if n_total > 0 else 0.0
 
     print(f"Alpha ERD epochs: {n_kept}/{n_total} kept "
@@ -424,42 +427,49 @@ def compute_alpha_erd(raw_clean, events, event_id, ch_names, fs=256):
     if n_kept == 0:
         print("WARNING: No epochs available for ERD computation")
         return {ch: None for ch in ch_names}, artifact_rate
-    
-    # Compute ERD per channel
-    # sfreq = raw_clean.info['sfreq']
-    times = epochs.times
-    pre_mask = (times >= baseline_win[0]) & (times <= baseline_win[1])
-    post_mask = (times >= 0.0) & (times <= 2.0)
+
+    times     = epochs.times
+    pre_mask  = (times >= baseline_win[0]) & (times <= baseline_win[1])
+    post_mask = (times >= 0.0) & (times <= 1.5)
 
     erd_results = {}
-    for i, ch_name in enumerate(ch_names):
-        # epochs.get_data() shape: (n_epochs, n_channels, n_times)
-        ch_epochs = epochs.get_data()[:, i, :]
 
+    for i, ch_name in enumerate(ch_names):
+        # Skip channels flagged as poor quality
+        if channel_quality and not channel_quality[ch_name]['clean']:
+            issues = channel_quality[ch_name]['issues']
+            print(f"Alpha ERD {ch_name}: SKIPPED — "
+                  f"baseline quality issues: {', '.join(issues)}")
+            erd_results[ch_name] = None
+            continue
+
+        ch_epochs = epochs.get_data()[:, i, :]
         baseline_powers = []
         task_powers = []
 
         for epoch in ch_epochs:
-            # Pre-stimulus baseline alpha power
-            pre_data_uv = epoch[pre_mask] * 1e6
-            pre_alpha = get_band_power(pre_data_uv, fs=fs, band=(8,12))
-            baseline_powers.append(pre_alpha)
-
-            # Post-stimulus task alpha power
+            pre_data_uv  = epoch[pre_mask] * 1e6
             post_data_uv = epoch[post_mask] * 1e6
-            post_alpha = get_band_power(post_data_uv, fs=fs, band=(8,12))
-            task_powers.append(post_alpha)
+            baseline_powers.append(
+                get_band_power(pre_data_uv, fs=fs, band=(8, 12)))
+            task_powers.append(
+                get_band_power(post_data_uv, fs=fs, band=(8, 12)))
 
         mean_baseline = np.mean(baseline_powers)
-        mean_task = np.mean(task_powers)
+        mean_task     = np.mean(task_powers)
 
-        # ERD as percentage change from baseline
-        erd_pct = ((mean_task - mean_baseline) / (mean_baseline + 1e-10)) * 100
+        if mean_baseline < 0.01:
+            print(f"WARNING: {ch_name} baseline alpha too low "
+                  f"({mean_baseline:.6f} µV²) — setting to None")
+            erd_results[ch_name] = None
+            continue
+
+        erd_pct = ((mean_task - mean_baseline) / mean_baseline) * 100
         erd_results[ch_name] = round(erd_pct, 2)
-
         print(f"Alpha ERD {ch_name}: {erd_pct:.1f}%  "
-              f"(baseline={mean_baseline:.3f}  task={mean_task:.3f})")
-        
+              f"(baseline={mean_baseline:.4f} µV²  "
+              f"task={mean_task:.4f} µV²)")
+
     return erd_results, artifact_rate
 
 def compute_rt_beta_prestimulus(raw_clean, events, event_id, ch_names, fs=256):
@@ -477,6 +487,7 @@ def compute_rt_beta_prestimulus(raw_clean, events, event_id, ch_names, fs=256):
         tmax=tmax,
         baseline=None,
         reject={'eeg': 150e-6},
+        event_repeated='drop',
         preload=True,
         verbose=False
     )
@@ -528,6 +539,7 @@ def compute_rt_erp_epochs(raw_clean, events, event_id, ch_names):
         tmax=tmax,
         baseline=baseline,
         reject={'eeg': 150e-6},
+        event_repeated='drop',
         preload=True,
         verbose=False
     )
@@ -632,6 +644,15 @@ def assemble_session_metrics(session_id, pipeline_version, baseline_metrics, nba
             'rt_erp_artifact_rate':    round(rt_erp_artifact_rate, 1),
             'rt_beta_artifact_rate':   round(rt_beta_artifact_rate, 1),
             'overall_artifact_rate':   overall_artifact_rate,
+            'channel_quality': {
+                ch: quality['clean'] 
+                for ch, quality in channel_quality.items()
+            },
+            'channel_quality_notes': {
+                ch: quality['issues']
+                for ch, quality in channel_quality.items()
+                if not quality['clean']
+            }
         },
 
         'baseline': baseline_metrics,
@@ -674,6 +695,34 @@ def write_analyzed_json(metrics, session_id):
     print(f"\nMetrics written to: {output_path}")
     return output_path
 
+def check_channel_quality(channel_powers, ch_names):
+    """
+    Flag channels with anomalous spectral profiles suggesting
+    muscle artifact or poor electrode contact.
+    Returns dict of channel quality flags.
+    """
+    quality = {}
+    for ch_name in ch_names:
+        powers = channel_powers[ch_name]
+        issues = []
+
+        if powers['gamma_rel'] > 0.15:
+            issues.append(f"high gamma ({powers['gamma_rel']:.3f})")
+        if powers['beta_rel'] > 0.35:
+            issues.append(f"high beta ({powers['beta_rel']:.3f})")
+        if powers['alpha_rel'] < 0.08:
+            issues.append(f"low alpha ({powers['alpha_rel']:.3f})")
+
+        quality[ch_name] = {
+            'clean': len(issues) == 0,
+            'issues': issues
+        }
+
+        status = 'CLEAN' if not issues else f"FLAGGED: {', '.join(issues)}"
+        print(f"Channel quality {ch_name}: {status}")
+
+    return quality
+
 # Main Function
 # Load data
 eeg_data, eeg_timestamps, events, session_data, trials_data, info, event_id = load_session(full_xdf_path, full_session_path, full_trials_path)
@@ -681,6 +730,7 @@ eeg_data, eeg_timestamps, events, session_data, trials_data, info, event_id = lo
 # Create Raw and Preprocess
 raw = mne.io.RawArray(eeg_data, info)
 raw_clean, events = preprocess(raw, events)
+#print(f"ICA explained variance: {ica.get_explained_variance_ratio(raw)}")
 
 # Baseline metrics
 ch_names = ['TP9', 'AF7', 'AF8', 'TP10']
@@ -689,6 +739,7 @@ baseline_metrics = None
 
 if baseline_data is not None:
     channel_powers = compute_baseline_band_powers(baseline_data, ch_names)
+    channel_quality = check_channel_quality(channel_powers, ch_names)
     composites = compute_baseline_composites(channel_powers)
     baseline_metrics = assemble_baseline_metrics(channel_powers, composites, baseline_data)
 
@@ -703,7 +754,7 @@ nback_erp_epochs, nback_erp_total, nback_erp_kept, nback_erp_artifact_rate = com
 p300_metrics = compute_p300(nback_erp_epochs, ch_names)
 
 # Alpha ERD
-erd_results, erd_artifact_rate = compute_alpha_erd(raw_clean, events, event_id, ch_names)
+erd_results, erd_artifact_rate = compute_alpha_erd(raw_clean, events, event_id, ch_names, channel_quality=channel_quality)
 
 # RT pre-stimulus beta
 rt_beta_results, rt_beta_artifact_rate = compute_rt_beta_prestimulus(raw_clean, events, event_id, ch_names)
